@@ -18,13 +18,26 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 <script>
 const q = new URLSearchParams(location.search);
 const get = (name) => (q.get(name) || "").replace(/[^A-Za-z0-9_-]/g, "");
-// Where to start. The game keeps it after the # so that jumping about seeks here instead of loading the page again.
-const startAt = () => parseInt(new URLSearchParams(location.hash.slice(1)).get("t") || get("t"), 10) || 0;
+// The game keeps the place (t), the number of jumps made (n) and whether it is paused (p) after the #, so that they
+// change what is playing without loading the page again.
+const after = (name) => parseInt(new URLSearchParams(location.hash.slice(1)).get(name), 10) || 0;
+const startAt = () => after("t") || parseInt(get("t"), 10) || 0;
+const paused = () => after("p") === 1;
 // The game reads the title: on "screen-blocked" it clicks the video once, as the player asked for it to play.
 const state = (name) => { document.title = "screen-" + name; };
-let blocked = false;
-let ready = null;
 const say = (text) => { document.getElementById("message").textContent = text; };
+
+// Each site sets these: move to a number of seconds, and match paused().
+let seek = () => {};
+let hold = () => {};
+let jumps = after("n");
+addEventListener("hashchange", () => {
+  if (after("n") !== jumps) {
+    jumps = after("n");
+    seek(startAt());
+  }
+  hold();
+});
 
 function frame(src) {
   const f = document.createElement("iframe");
@@ -32,24 +45,30 @@ function frame(src) {
   f.allowFullscreen = true;
   f.src = src;
   document.getElementById("player").appendChild(f);
+  return f;
+}
+
+function script(src, onload, name) {
+  const s = document.createElement("script");
+  s.src = src;
+  s.onload = onload;
+  s.onerror = () => say(name + " could not be reached.");
+  document.head.appendChild(s);
 }
 
 const site = get("s");
-addEventListener("hashchange", () => {
-  if (site === "youtube") {
-    if (ready) ready.seekTo(startAt(), true);
-  } else {
-    location.reload();
-  }
-});
 if (site === "youtube") {
+  let player = null;
+  let started = false;
+  let blocked = false;
   window.onYouTubeIframeAPIReady = () => {
-    const vars = { autoplay: 1, start: startAt(), rel: 0, playsinline: 1 };
+    // No "start" here: a video asked to start a minute or more in often never began. It starts at the beginning and
+    // is moved once it is playing.
+    const vars = { autoplay: 1, rel: 0, playsinline: 1 };
     if (get("list")) { vars.list = get("list"); vars.listType = "playlist"; }
     const options = {
       width: "100%", height: "100%", playerVars: vars,
       events: {
-        onReady: (e) => { ready = e.target; },
         onError: (e) => say(e.data === 101 || e.data === 150
           ? "The owner of this video does not allow it to play outside YouTube."
           : "YouTube could not play this video (error " + e.data + ")."),
@@ -59,23 +78,50 @@ if (site === "youtube") {
           // Only worth saying if the game's click did not start it.
           setTimeout(() => { if (blocked) say("Press play: open Remote on the screen's menu and click the video."); }, 3000);
         },
-        onStateChange: (e) => { if (e.data === 1) { blocked = false; state("playing"); say(""); } }
+        onStateChange: (e) => {
+          if (e.data !== 1) return;
+          blocked = false;
+          state("playing");
+          say("");
+          if (!started) {
+            started = true;
+            if (startAt() > 0) player.seekTo(startAt(), true);
+          }
+          if (paused()) player.pauseVideo();
+        }
       }
     };
     if (get("v")) options.videoId = get("v");
-    new YT.Player("player", options);
+    player = new YT.Player("player", options);
+    // Until it has played once there is nothing to move or pause: the first "playing" picks both up.
+    seek = (at) => { if (started) player.seekTo(at, true); };
+    hold = () => { if (started) paused() ? player.pauseVideo() : player.playVideo(); };
   };
-  const api = document.createElement("script");
-  api.src = "https://www.youtube.com/iframe_api";
-  api.onerror = () => say("YouTube could not be reached.");
-  document.head.appendChild(api);
+  script("https://www.youtube.com/iframe_api", null, "YouTube");
 } else if (site === "vimeo" && get("v")) {
-  frame("https://player.vimeo.com/video/" + get("v") + "?autoplay=1" + (get("h") ? "&h=" + get("h") : "") + "#t=" + startAt() + "s");
-} else if (site === "twitch") {
-  const parent = "&autoplay=true&parent=" + encodeURIComponent(location.hostname);
-  if (get("clip")) frame("https://clips.twitch.tv/embed?clip=" + get("clip") + parent);
-  else if (get("video")) frame("https://player.twitch.tv/?video=" + get("video") + "&time=" + startAt() + "s" + parent);
-  else if (get("channel")) frame("https://player.twitch.tv/?channel=" + get("channel") + parent);
+  const f = frame("https://player.vimeo.com/video/" + get("v") + "?autoplay=1" + (get("h") ? "&h=" + get("h") : "") + "#t=" + startAt() + "s");
+  const tell = (method, value) => f.contentWindow.postMessage(JSON.stringify({ method: method, value: value }), "https://player.vimeo.com");
+  seek = (at) => tell("setCurrentTime", at);
+  hold = () => tell(paused() ? "pause" : "play");
+} else if (site === "twitch" && get("clip")) {
+  // A clip has no way to be paused from outside, so pausing takes it away.
+  const src = "https://clips.twitch.tv/embed?autoplay=true&clip=" + get("clip") + "&parent=" + encodeURIComponent(location.hostname);
+  let f = frame(src);
+  seek = () => { if (f) f.src = src; };
+  hold = () => {
+    if (paused() && f) { f.remove(); f = null; }
+    else if (!paused() && !f) f = frame(src);
+  };
+} else if (site === "twitch" && (get("video") || get("channel"))) {
+  script("https://player.twitch.tv/js/embed/v1.js", () => {
+    const options = { width: "100%", height: "100%", autoplay: true, parent: [location.hostname] };
+    if (get("video")) { options.video = get("video"); options.time = startAt() + "s"; }
+    else options.channel = get("channel");
+    const player = new Twitch.Player("player", options);
+    seek = (at) => { if (get("video")) player.seek(at); };
+    hold = () => paused() ? player.pause() : player.play();
+    player.addEventListener(Twitch.Player.PLAYING, () => { if (paused()) player.pause(); });
+  }, "Twitch");
 } else {
   say("Nothing to play.");
 }
