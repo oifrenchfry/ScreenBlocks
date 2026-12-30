@@ -18,7 +18,12 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 <script>
 const q = new URLSearchParams(location.search);
 const get = (name) => (q.get(name) || "").replace(/[^A-Za-z0-9_-]/g, "");
-const start = parseInt(get("t"), 10) || 0;
+// Where to start. The game keeps it after the # so that jumping about seeks here instead of loading the page again.
+const startAt = () => parseInt(new URLSearchParams(location.hash.slice(1)).get("t") || get("t"), 10) || 0;
+// The game reads the title: on "screen-blocked" it clicks the video once, as the player asked for it to play.
+const state = (name) => { document.title = "screen-" + name; };
+let blocked = false;
+let ready = null;
 const say = (text) => { document.getElementById("message").textContent = text; };
 
 function frame(src) {
@@ -30,18 +35,31 @@ function frame(src) {
 }
 
 const site = get("s");
+addEventListener("hashchange", () => {
+  if (site === "youtube") {
+    if (ready) ready.seekTo(startAt(), true);
+  } else {
+    location.reload();
+  }
+});
 if (site === "youtube") {
   window.onYouTubeIframeAPIReady = () => {
-    const vars = { autoplay: 1, start: start, rel: 0, playsinline: 1 };
+    const vars = { autoplay: 1, start: startAt(), rel: 0, playsinline: 1 };
     if (get("list")) { vars.list = get("list"); vars.listType = "playlist"; }
     const options = {
       width: "100%", height: "100%", playerVars: vars,
       events: {
+        onReady: (e) => { ready = e.target; },
         onError: (e) => say(e.data === 101 || e.data === 150
           ? "The owner of this video does not allow it to play outside YouTube."
           : "YouTube could not play this video (error " + e.data + ")."),
-        onAutoplayBlocked: () => say("Press play: open Remote on the screen's menu and click the video."),
-        onStateChange: (e) => { if (e.data === 1) say(""); }
+        onAutoplayBlocked: () => {
+          blocked = true;
+          state("blocked");
+          // Only worth saying if the game's click did not start it.
+          setTimeout(() => { if (blocked) say("Press play: open Remote on the screen's menu and click the video."); }, 3000);
+        },
+        onStateChange: (e) => { if (e.data === 1) { blocked = false; state("playing"); say(""); } }
       }
     };
     if (get("v")) options.videoId = get("v");
@@ -52,11 +70,11 @@ if (site === "youtube") {
   api.onerror = () => say("YouTube could not be reached.");
   document.head.appendChild(api);
 } else if (site === "vimeo" && get("v")) {
-  frame("https://player.vimeo.com/video/" + get("v") + "?autoplay=1" + (get("h") ? "&h=" + get("h") : "") + "#t=" + start + "s");
+  frame("https://player.vimeo.com/video/" + get("v") + "?autoplay=1" + (get("h") ? "&h=" + get("h") : "") + "#t=" + startAt() + "s");
 } else if (site === "twitch") {
   const parent = "&autoplay=true&parent=" + encodeURIComponent(location.hostname);
   if (get("clip")) frame("https://clips.twitch.tv/embed?clip=" + get("clip") + parent);
-  else if (get("video")) frame("https://player.twitch.tv/?video=" + get("video") + "&time=" + start + "s" + parent);
+  else if (get("video")) frame("https://player.twitch.tv/?video=" + get("video") + "&time=" + startAt() + "s" + parent);
   else if (get("channel")) frame("https://player.twitch.tv/?channel=" + get("channel") + parent);
 } else {
   say("Nothing to play.");
